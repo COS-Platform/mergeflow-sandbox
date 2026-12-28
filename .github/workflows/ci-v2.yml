@@ -1,0 +1,73 @@
+name: ci-v2
+# mergeflow-sandbox's PR lane, TOUCHED-ONLY, 10 MINUTES HARD (owner ruling 2026-12-28: a PR's CI takes 10 minutes, HARD;
+# touched tests only, never a full run). Pattern: COS-platform #2375 / fleet-skills #1014 / vetagent-corp #80.
+# ci.yml (id 388996260) stays disabled; this file replaces it. `test` keeps its name: it is the context the (disabled)
+# main-merge-queue ruleset 25371709 requires. merge_group stays: the merge queue fires it.
+#   scope ── unit ── test (the aggregator, `if: always()`)
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-v2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    runs-on: [self-hosted, org]
+    timeout-minutes: 10   # 10 HARD
+    outputs:
+      unit_tests: ${{ steps.s.outputs.unit_tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - id: s
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: python3 .github/scripts/ci_select.py scope --base "$BASE" --out "$GITHUB_OUTPUT"
+
+  unit:
+    needs: scope
+    runs-on: [self-hosted, org]
+    timeout-minutes: 10   # 10 HARD
+    env:
+      SEL: ${{ needs.scope.outputs.unit_tests }}
+    steps:
+      - name: "⛔ LOUD RED: a PR or merge group may never run the full suite"
+        run: |
+          [ "$SEL" != ALL ] || { echo "::error title=⛔ FULL SUITE ON A PR::this ${{ github.event_name }} run was handed the FULL suite (tests=ALL). Owner ruling 2026-12-28: touched tests only, 10 minutes HARD."; exit 1; }
+          echo "selected: $SEL"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Test dependencies
+        run: python -m pip install --quiet pytest PyYAML
+      - name: Guards (every PR, whatever the diff)
+        run: python -m pytest -q -p no:cacheprovider tests/test_ci_select.py
+      - name: Selected unit tests
+        run: |
+          . "$GITHUB_WORKSPACE/.github/scripts/ci_pick.sh" || exit 1
+          if ci_pick --ext .py --cwd . .; then
+            T=""
+            for f in $CI_T; do [ "$f" = tests/test_ci_select.py ] || T="$T $f"; done
+            if [ -n "$T" ]; then python -m pytest -q -p no:cacheprovider $T; else echo "only the guard selected (run above)"; fi
+          else
+            echo "skip: no test maps to this diff"
+          fi
+
+  test:
+    name: test
+    needs: [scope, unit]
+    if: always()
+    runs-on: [self-hosted, org]
+    timeout-minutes: 10   # 10 HARD
+    steps:
+      - env:
+          SCOPE: ${{ needs.scope.result }}
+          UNIT: ${{ needs.unit.result }}
+        run: |
+          echo "scope=$SCOPE unit=$UNIT"
+          [ "$SCOPE" = success ] && [ "$UNIT" = success ] || { echo "::error::scope=$SCOPE unit=$UNIT"; exit 1; }
